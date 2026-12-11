@@ -550,3 +550,68 @@ class TestParallelTests(UnitTestCase):
 			frappe_init = Path(frappe.__file__).resolve()
 			self.assertIn(frappe_init, measured)
 			self.assertTrue(data.lines(str(frappe_init)))
+
+	def test_clone_sqlite_worker_site_with_localhost_domains(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			live_sites = root / "sites"
+			temp_sites = root / "temp-sites"
+			source_dir = live_sites / "test_site"
+			(source_dir / "db").mkdir(parents=True)
+			(live_sites / "common_site_config.json").write_text("{}", encoding="utf-8")
+			(source_dir / "site_config.json").write_text(
+				json.dumps(
+					{"db_type": "sqlite", "db_name": "test_site", "host_name": "http://localhost:8000"}
+				),
+				encoding="utf-8",
+			)
+			with closing(sqlite3.connect(source_dir / "db" / "test_site.db")) as conn:
+				conn.execute("create table items (id int)")
+				conn.commit()
+
+			ws = clone_sqlite_worker_site(live_sites, temp_sites, "test_site", 2, use_localhost_domains=True)
+			self.assertTrue(ws.name.endswith(".localhost"))
+			self.assertNotIn("_", ws.name)
+			cloned_conf = json.loads((temp_sites / ws.name / "site_config.json").read_text(encoding="utf-8"))
+			self.assertEqual(cloned_conf["host_name"], f"http://{ws.name}:8000")
+
+	def test_run_ui_tests_cli_workers_validation_and_provisioning(self):
+		from contextlib import contextmanager
+
+		from frappe.commands.testing import run_ui_tests
+
+		context = CliCtxObj(sites=["test_site"], force=False, profile=False, verbose=False)
+
+		@contextmanager
+		def fake_ephemeral(site, workers, sites_path, *, use_localhost_domains=False):
+			self.assertEqual(site, "test_site")
+			self.assertEqual(workers, 3)
+			self.assertTrue(use_localhost_domains)
+			yield ["test-site-worker-2.localhost", "test-site-worker-3.localhost"]
+
+		with (
+			patch.object(frappe, "init"),
+			patch.object(frappe, "get_app_source_path", return_value="/tmp/app"),
+			patch("frappe.commands.testing._has_config", side_effect=lambda _p, kind: kind == "playwright"),
+			patch("frappe.commands.testing._run_playwright") as run_pw,
+			patch("frappe.testing.parallel.ephemeral_worker_sites", side_effect=fake_ephemeral),
+		):
+			bad = CliRunner().invoke(
+				run_ui_tests, ["frappe", "--workers", "2", "--parallel-site", "other"], obj=context
+			)
+			self.assertNotEqual(bad.exit_code, 0)
+
+			ok = CliRunner().invoke(run_ui_tests, ["frappe", "--headless", "--workers", "3"], obj=context)
+			self.assertEqual(ok.exit_code, 0, ok.output)
+			self.assertEqual(
+				run_pw.call_args.kwargs["parallel_site"],
+				("test-site-worker-2.localhost", "test-site-worker-3.localhost"),
+			)
+
+		with (
+			patch.object(frappe, "init"),
+			patch.object(frappe, "get_app_source_path", return_value="/tmp/app"),
+			patch("frappe.commands.testing._has_config", side_effect=lambda _p, kind: kind == "cypress"),
+		):
+			bad_cypress = CliRunner().invoke(run_ui_tests, ["frappe", "--workers", "2"], obj=context)
+			self.assertNotEqual(bad_cypress.exit_code, 0)

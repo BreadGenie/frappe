@@ -662,6 +662,13 @@ def _yarn_add(frappe_path: str, packages: str):
 	help="Additional site to run tests on in parallel. Each site gets its own worker",
 )
 @click.option(
+	"--workers",
+	callback=_parse_workers,
+	metavar="N|auto",
+	default=None,
+	help="Number of parallel Playwright workers (provisions ephemeral worker sites automatically).",
+)
+@click.option(
 	"--spec",
 	type=click.Path(dir_okay=False, file_okay=True),
 	help="Spec file to run",
@@ -676,6 +683,7 @@ def run_ui_tests(
 	headless=False,
 	browser=None,
 	parallel_site=(),
+	workers=None,
 	runnerargs=None,
 	spec=None,
 	parallel=False,
@@ -703,6 +711,11 @@ def run_ui_tests(
 		click.secho(f"{app} has no playwright or cypress config", fg="red")
 		raise click.exceptions.Exit(1)
 
+	if workers is not None and parallel_site:
+		raise click.UsageError("--workers and --parallel-site are mutually exclusive.")
+	if workers is not None and workers > 1 and runner is not _run_playwright:
+		raise click.UsageError("--workers is only supported for Playwright UI tests.")
+
 	if runner is _run_playwright and (parallel or with_coverage or ci_build_id):
 		click.secho(
 			"--parallel, --with-coverage and --ci-build-id only apply to Cypress and are ignored",
@@ -710,16 +723,34 @@ def run_ui_tests(
 		)
 
 	try:
-		runner(
-			site=site,
-			app_base_path=app_base_path,
-			frappe_path=frappe_path,
-			headless=headless,
-			browser=browser,
-			spec=spec,
-			parallel_site=parallel_site,
-			runnerargs=runnerargs or [],
-		)
+		if workers is not None and workers > 1:
+			from pathlib import Path
+
+			from frappe.testing.parallel import ephemeral_worker_sites
+
+			sites_path = Path(getattr(frappe.local, "sites_path", ".")).resolve()
+			with ephemeral_worker_sites(site, workers, sites_path, use_localhost_domains=True) as extra_sites:
+				runner(
+					site=site,
+					app_base_path=app_base_path,
+					frappe_path=frappe_path,
+					headless=headless,
+					browser=browser,
+					spec=spec,
+					parallel_site=tuple(extra_sites),
+					runnerargs=runnerargs or [],
+				)
+		else:
+			runner(
+				site=site,
+				app_base_path=app_base_path,
+				frappe_path=frappe_path,
+				headless=headless,
+				browser=browser,
+				spec=spec,
+				parallel_site=parallel_site,
+				runnerargs=runnerargs or [],
+			)
 	except subprocess.CalledProcessError as e:
 		click.secho("UI tests failed", fg="red")
 		raise click.exceptions.Exit(1) from e

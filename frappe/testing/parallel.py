@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import click
 
@@ -229,13 +230,29 @@ def prepare_temp_sites_path(live_sites_path: Path, temp_sites_dir: Path) -> None
 
 
 def _create_worker_site_skeleton(
-	live_sites_path: Path, temp_sites_dir: Path, source_site: str, worker_index: int, config: dict
+	live_sites_path: Path,
+	temp_sites_dir: Path,
+	source_site: str,
+	worker_index: int,
+	config: dict,
+	*,
+	use_localhost_domains: bool = False,
 ) -> tuple[str, Path]:
 	prepare_temp_sites_path(live_sites_path, temp_sites_dir)
-	target_site = f"{source_site}-worker-{worker_index}-{secrets.token_hex(4)}"
+	if use_localhost_domains:
+		safe_prefix = source_site.replace("_", "-")
+		target_site = f"{safe_prefix}-worker-{worker_index}-{secrets.token_hex(4)}.localhost"
+	else:
+		target_site = f"{source_site}-worker-{worker_index}-{secrets.token_hex(4)}"
 	target_config = dict(config)
-	if isinstance(host_name := target_config.get("host_name"), str) and source_site in host_name:
-		target_config["host_name"] = host_name.replace(source_site, target_site, 1)
+	if isinstance(host_name := target_config.get("host_name"), str):
+		if source_site in host_name:
+			target_config["host_name"] = host_name.replace(source_site, target_site, 1)
+		elif use_localhost_domains:
+			parsed = urlsplit(host_name)
+			if parsed.hostname:
+				netloc = f"{target_site}:{parsed.port}" if parsed.port else target_site
+				target_config["host_name"] = urlunsplit(parsed._replace(netloc=netloc))
 	target_dir = temp_sites_dir / target_site
 	for subdir in ("public/files", "private/files", "private/backups", "locks", "logs"):
 		(target_dir / subdir).mkdir(parents=True, exist_ok=True)
@@ -278,7 +295,12 @@ def _root_connection(live_sites_path: Path, site: str, db_type: str, root_creds:
 
 
 def clone_sqlite_worker_site(
-	live_sites_path: Path, temp_sites_dir: Path, source_site: str, worker_index: int
+	live_sites_path: Path,
+	temp_sites_dir: Path,
+	source_site: str,
+	worker_index: int,
+	*,
+	use_localhost_domains: bool = False,
 ) -> WorkerSite:
 	source_dir = live_sites_path / source_site
 	config_path = source_dir / "site_config.json"
@@ -298,7 +320,12 @@ def clone_sqlite_worker_site(
 
 	target_db_name = f"_{secrets.token_hex(8)}"
 	target_site, target_dir = _create_worker_site_skeleton(
-		live_sites_path, temp_sites_dir, source_site, worker_index, {**config, "db_name": target_db_name}
+		live_sites_path,
+		temp_sites_dir,
+		source_site,
+		worker_index,
+		{**config, "db_name": target_db_name},
+		use_localhost_domains=use_localhost_domains,
 	)
 	target_db_dir = target_dir / "db"
 	target_db_dir.mkdir(mode=0o700, exist_ok=True)
@@ -412,6 +439,8 @@ def _clone_mariadb_worker_sites(
 	count: int,
 	worker_sites: list[WorkerSite],
 	root_creds: dict[str, str | None],
+	*,
+	use_localhost_domains: bool = False,
 ) -> None:
 	from frappe.database.db_manager import DbManager
 
@@ -465,6 +494,7 @@ def _clone_mariadb_worker_sites(
 				source_site,
 				index,
 				{**source_config, "db_name": target_db, "db_user": target_db, "db_password": target_password},
+				use_localhost_domains=use_localhost_domains,
 			)
 			worker_sites.append(
 				WorkerSite(
@@ -504,6 +534,8 @@ def _clone_postgres_worker_sites(
 	count: int,
 	worker_sites: list[WorkerSite],
 	root_creds: dict[str, str | None],
+	*,
+	use_localhost_domains: bool = False,
 ) -> None:
 	from psycopg import sql
 
@@ -520,7 +552,12 @@ def _clone_postgres_worker_sites(
 		for index in range(2, count + 2):
 			target_db = f"_{secrets.token_hex(8)}"
 			target_site, _ = _create_worker_site_skeleton(
-				live_sites_path, temp_sites_dir, source_site, index, {**source_config, "db_name": target_db}
+				live_sites_path,
+				temp_sites_dir,
+				source_site,
+				index,
+				{**source_config, "db_name": target_db},
+				use_localhost_domains=use_localhost_domains,
 			)
 			worker_sites.append(
 				WorkerSite(
@@ -556,6 +593,8 @@ def provision_worker_sites(
 	tmp_dir: Path,
 	worker_sites: list[WorkerSite],
 	root_creds: dict[str, str | None],
+	*,
+	use_localhost_domains: bool = False,
 ) -> list[WorkerSite]:
 	if not (sites_path / primary_site / "site_config.json").is_file():
 		raise click.UsageError(f"Site '{primary_site}' does not exist under {sites_path}.")
@@ -577,22 +616,75 @@ def provision_worker_sites(
 
 	if db_type == "sqlite":
 		worker_sites.extend(
-			clone_sqlite_worker_site(sites_path, temp_sites_dir, primary_site, i)
+			clone_sqlite_worker_site(
+				sites_path,
+				temp_sites_dir,
+				primary_site,
+				i,
+				use_localhost_domains=use_localhost_domains,
+			)
 			for i in range(2, workers + 1)
 		)
 	elif db_type == "mariadb":
 		_clone_mariadb_worker_sites(
-			sites_path, temp_sites_dir, tmp_dir, primary_site, extra, worker_sites, root_creds
+			sites_path,
+			temp_sites_dir,
+			tmp_dir,
+			primary_site,
+			extra,
+			worker_sites,
+			root_creds,
+			use_localhost_domains=use_localhost_domains,
 		)
 	elif db_type == "postgres":
 		_clone_postgres_worker_sites(
-			sites_path, temp_sites_dir, primary_site, extra, worker_sites, root_creds
+			sites_path,
+			temp_sites_dir,
+			primary_site,
+			extra,
+			worker_sites,
+			root_creds,
+			use_localhost_domains=use_localhost_domains,
 		)
 	else:
 		raise click.UsageError(f"Unsupported db_type '{db_type}' for parallel test execution.")
 
 	_attach_ephemeral_redis(worker_sites)
 	return worker_sites
+
+
+@contextmanager
+def ephemeral_worker_sites(
+	primary_site: str,
+	workers: int,
+	sites_path: Path,
+	*,
+	use_localhost_domains: bool = False,
+):
+	with tempfile.TemporaryDirectory(prefix="frappe-parallel-sites-") as tmp:
+		worker_sites: list[WorkerSite] = []
+		root_creds: dict[str, str | None] = {}
+		is_main_thread = threading.current_thread() is threading.main_thread()
+		previous_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
+		if is_main_thread:
+			signal.signal(signal.SIGTERM, lambda _s, _f: (_ for _ in ()).throw(KeyboardInterrupt))
+		try:
+			provision_worker_sites(
+				primary_site,
+				workers,
+				sites_path,
+				sites_path,
+				Path(tmp),
+				worker_sites,
+				root_creds,
+				use_localhost_domains=use_localhost_domains,
+			)
+			frappe.init(primary_site, sites_path=str(sites_path))
+			yield [ws.name for ws in worker_sites[1:]]
+		finally:
+			if is_main_thread and previous_sigterm is not None:
+				signal.signal(signal.SIGTERM, previous_sigterm)
+			cleanup_worker_sites(worker_sites, sites_path, primary_site, root_creds=root_creds)
 
 
 def cleanup_worker_sites(
